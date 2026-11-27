@@ -6,7 +6,7 @@ import re
 from typing import Any, Optional
 
 from snaffler.analysis.archive_scanner import MAX_ARCHIVE_MEMBERS, evaluate_archive, list_archive_members
-from snaffler.analysis.binary_detect import read_magic
+from snaffler.analysis.binary_detect import is_binary_content, read_magic
 from snaffler.analysis.certificates import CertificateChecker
 from snaffler.analysis.content_cache import ContentHashCache
 from snaffler.analysis.content_scanner import evaluate_content
@@ -199,8 +199,11 @@ class FileScanner:
             best_result = FileResult.pick_best(best_result, archive)
 
         if prior._can_scan_content:
-            if self._skip_binary and read_magic(data):
-                logger.debug(f"Skipping content scan (binary): {ctx.unc_path}")
+            if self._skip_binary and is_binary_content(data):
+                magic_name = read_magic(data)
+                logger.debug(
+                    f"Skipping content scan (binary{f' - {magic_name}' if magic_name else ''}): {ctx.unc_path}"
+                )
             else:
                 targeted_names = set(prior.content_rule_names)
 
