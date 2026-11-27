@@ -49,6 +49,7 @@ DEFAULT_MIN_INTEREST = 0
 DEFAULT_MAX_READ_BYTES = 2 * MB  # 2 MB
 DEFAULT_MAX_FILE_BYTES = 10 * MB  # 10 MB
 DEFAULT_MATCH_CONTEXT = 200  # bytes
+DEFAULT_DEDUP_MAX_BYTES = 5 * MB  # 5 MB
 
 # Network
 DEFAULT_TIMEOUT_SECONDS = 5
@@ -400,6 +401,18 @@ def main(
         help="Skip content scanning for native compiled binaries (ELF, PE, Mach-O) detected by magic bytes",
         rich_help_panel="Scanning",
     ),
+    dedup_content: bool = typer.Option(
+        False,
+        "--dedup-content",
+        help="Skip re-running content rules against files with identical bytes to one already scanned this run",
+        rich_help_panel="Scanning",
+    ),
+    dedup_max_bytes: int = typer.Option(
+        DEFAULT_DEDUP_MAX_BYTES,
+        "--dedup-max-bytes",
+        help=f"Only hash/cache file content up to this size for --dedup-content (default: {DEFAULT_DEDUP_MAX_BYTES // MB} MB)",
+        rich_help_panel="Scanning",
+    ),
     # ---------------- ADVANCED ----------------
     max_threads: int = typer.Option(
         DEFAULT_MAX_THREADS,
@@ -514,6 +527,8 @@ def main(
         fast=fast,
         match_filter=match_filter,
         skip_binary=skip_binary,
+        dedup_content=dedup_content,
+        dedup_max_bytes=dedup_max_bytes,
         snaffle_path=snaffle_path,
         max_threads=max_threads,
         dns_threads=dns_threads,

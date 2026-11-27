@@ -8,6 +8,7 @@ from typing import Any, Optional
 from snaffler.analysis.archive_scanner import MAX_ARCHIVE_MEMBERS, evaluate_archive, list_archive_members
 from snaffler.analysis.binary_detect import read_magic
 from snaffler.analysis.certificates import CertificateChecker
+from snaffler.analysis.content_cache import ContentHashCache
 from snaffler.analysis.content_scanner import evaluate_content
 from snaffler.analysis.model.file_context import FileContext
 from snaffler.analysis.model.file_result import FileResult
@@ -48,6 +49,14 @@ class FileScanner:
         self._max_read_bytes = cfg.scanning.max_read_bytes
         self._match_context_bytes = cfg.scanning.match_context_bytes
         self._skip_binary = getattr(cfg.scanning, "skip_binary", False)
+
+        # Content-hash dedup: skip re-running content rules on files whose
+        # bytes are identical to one already scanned this run. Shared across
+        # all consumer threads (this FileScanner instance is shared), hence
+        # the lock inside ContentHashCache itself.
+        self._dedup_content = bool(getattr(cfg.scanning, "dedup_content", False))
+        self._dedup_max_bytes = int(getattr(cfg.scanning, "dedup_max_bytes", 5_242_880))
+        self._content_cache: ContentHashCache | None = ContentHashCache() if self._dedup_content else None
 
     def _filter_result(
         self,
@@ -194,26 +203,76 @@ class FileScanner:
                 logger.debug(f"Skipping content scan (binary): {ctx.unc_path}")
             else:
                 targeted_names = set(prior.content_rule_names)
-                if targeted_names:
-                    content_rules = sorted(
-                        (
-                            self.rule_evaluator.content_rules_by_name[n]
-                            for n in targeted_names
-                            if n in self.rule_evaluator.content_rules_by_name
-                        ),
-                        key=lambda r: r.triage.level,
-                        reverse=True,
-                    )
-                else:
-                    content_rules = self.rule_evaluator.content_rules
 
-                content = evaluate_content(
-                    ctx,
-                    data,
-                    content_rules,
-                    self.rule_evaluator,
-                    self._match_context_bytes,
+                # Dedup is only safe against the *default* content-rule set:
+                # a RELAY narrowed the rules to check for this particular
+                # file, so a cache keyed on content-hash alone could replay
+                # a verdict computed against a different rule subset for
+                # some other file that happens to share these bytes.
+                # Cert/archive checks are handled above and are untouched by
+                # this cache either way.
+                use_cache = (
+                    self._content_cache is not None
+                    and not targeted_names
+                    and not prior._needs_cert_check
+                    and not prior._needs_archive_peek
+                    and len(data) <= self._dedup_max_bytes
                 )
+
+                content: FileResult | None = None
+                digest: bytes | None = None
+                cache_hit = False
+                if use_cache:
+                    assert self._content_cache is not None
+                    digest = ContentHashCache.hash_data(data)
+                    cache_hit, cached = self._content_cache.get(digest)
+                    if cache_hit:
+                        logger.debug(f"Content-hash cache hit, skipping content scan: {ctx.unc_path}")
+                        # Postmatch discard rules key off *this* file's own
+                        # name/path, not its content, so they must still be
+                        # re-checked per file even though the content match
+                        # itself is being replayed from cache.
+                        if cached is not None and not self.rule_evaluator.should_discard_postmatch(ctx):
+                            # Replay the cached verdict against *this* file's
+                            # own identity — never reuse the cached path.
+                            content = FileResult(
+                                file_path=ctx.unc_path,
+                                size=ctx.size,
+                                modified=ctx.modified,
+                                created=ctx.created,
+                                accessed=ctx.accessed,
+                                triage=cached.triage,
+                                rule_name=cached.rule_name,
+                                match=cached.match,
+                                context=cached.context,
+                                display_name=ctx.display_name,
+                            )
+
+                if not cache_hit:
+                    if targeted_names:
+                        content_rules = sorted(
+                            (
+                                self.rule_evaluator.content_rules_by_name[n]
+                                for n in targeted_names
+                                if n in self.rule_evaluator.content_rules_by_name
+                            ),
+                            key=lambda r: r.triage.level,
+                            reverse=True,
+                        )
+                    else:
+                        content_rules = self.rule_evaluator.content_rules
+
+                    content = evaluate_content(
+                        ctx,
+                        data,
+                        content_rules,
+                        self.rule_evaluator,
+                        self._match_context_bytes,
+                    )
+                    if use_cache:
+                        assert self._content_cache is not None and digest is not None
+                        self._content_cache.put(digest, content)
+
                 best_result = FileResult.pick_best(best_result, content)
 
         return best_result

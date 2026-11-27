@@ -59,6 +59,8 @@ def build_config(
     fast: Any,
     match_filter: Any,
     skip_binary: Any,
+    dedup_content: Any,
+    dedup_max_bytes: Any,
     snaffle_path: Any,
     max_threads: Any,
     dns_threads: Any,
@@ -271,6 +273,11 @@ def build_config(
 
     if _explicit("skip_binary"):
         cfg.scanning.skip_binary = skip_binary
+
+    if _explicit("dedup_content"):
+        cfg.scanning.dedup_content = dedup_content
+    if _explicit("dedup_max_bytes"):
+        cfg.scanning.dedup_max_bytes = dedup_max_bytes
 
     if match_filter:
         import re

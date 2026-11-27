@@ -160,6 +160,12 @@ class ScanningConfig:
     skip_binary: bool = False
     cert_passwords: list[str] = field(default_factory=lambda: list(DEFAULT_CERT_PASSWORDS))
 
+    # Content-hash dedup: skip re-running content rules (decode + regex)
+    # against files whose bytes exactly match one already scanned this run.
+    # Only applies to the default (non-RELAY-targeted) content rule set.
+    dedup_content: bool = False
+    dedup_max_bytes: int = 5_242_880  # 5 MB — only hash/cache files up to this size
+
 
 # ---------------- OUTPUT ----------------
 
