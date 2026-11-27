@@ -894,3 +894,228 @@ def test_skip_binary_relay_to_content_skipped_on_binary():
     result = scanner.scan_file("//srv/share/settings.config", 204, 1700000000.0)
 
     assert result is None
+
+
+# ---------------- dedup_content tests ----------------
+
+def make_cfg_dedup(dedup=True, max_bytes=1024 * 1024, match_filter=None):
+    cfg = make_cfg(match_filter=match_filter)
+    cfg.scanning.dedup_content = dedup
+    cfg.scanning.dedup_max_bytes = max_bytes
+    return cfg
+
+
+def _content_rule(name="FindPassword", wordlist=("password=",), triage=Triage.RED):
+    from snaffler.classifiers.rules import ClassifierRule, EnumerationScope, MatchListType
+    return ClassifierRule(
+        rule_name=name,
+        enumeration_scope=EnumerationScope.CONTENTS_ENUMERATION,
+        match_action=MatchAction.SNAFFLE,
+        match_location=MatchLocation.FILE_CONTENT_AS_STRING,
+        wordlist_type=MatchListType.CONTAINS,
+        wordlist=list(wordlist),
+        triage=triage,
+    )
+
+
+def test_dedup_content_skips_evaluate_content_on_second_identical_file():
+    """Second file with byte-identical content should not re-run evaluate_content."""
+    data = b"config line\npassword=hunter2\nmore config\n"
+    accessor = MagicMock()
+    accessor.read.return_value = data
+
+    evaluator = RuleEvaluator(
+        file_rules=[],
+        content_rules=[_content_rule()],
+        postmatch_rules=[],
+    )
+
+    scanner = FileScanner(make_cfg_dedup(dedup=True), accessor, evaluator)
+
+    with patch(
+        "snaffler.analysis.file_scanner.evaluate_content",
+        wraps=__import__("snaffler.analysis.content_scanner", fromlist=["evaluate_content"]).evaluate_content,
+    ) as spy:
+        r1 = scanner.scan_file("//srv/share1/config.txt", len(data), 1700000000.0)
+        r2 = scanner.scan_file("//srv/share2/config.txt", len(data), 1700000000.0)
+
+    assert spy.call_count == 1  # second file hit the cache, no re-evaluation
+    assert isinstance(r1, FileResult)
+    assert isinstance(r2, FileResult)
+    assert r1.rule_name == "FindPassword"
+    assert r2.rule_name == "FindPassword"
+
+
+def test_dedup_content_replays_match_with_the_new_files_own_path():
+    """A cache hit must report the current file's path, not the original's."""
+    data = b"password=hunter2"
+    accessor = MagicMock()
+    accessor.read.return_value = data
+
+    evaluator = RuleEvaluator(
+        file_rules=[],
+        content_rules=[_content_rule()],
+        postmatch_rules=[],
+    )
+
+    scanner = FileScanner(make_cfg_dedup(dedup=True), accessor, evaluator)
+
+    r1 = scanner.scan_file("//srv/hostA/share/config.txt", len(data), 1700000000.0)
+    r2 = scanner.scan_file("//srv/hostB/share/config.txt", len(data), 1700000000.0)
+
+    assert r1.file_path == "//srv/hostA/share/config.txt"
+    assert r2.file_path == "//srv/hostB/share/config.txt"
+    assert r1.rule_name == r2.rule_name == "FindPassword"
+
+
+def test_dedup_content_caches_negative_result_too():
+    """Identical boring content that matches nothing should also be cached
+    (and not crash/mis-fire on replay)."""
+    data = b"just some boring text with no secrets in it"
+    accessor = MagicMock()
+    accessor.read.return_value = data
+
+    evaluator = RuleEvaluator(
+        file_rules=[],
+        content_rules=[_content_rule()],
+        postmatch_rules=[],
+    )
+
+    scanner = FileScanner(make_cfg_dedup(dedup=True), accessor, evaluator)
+
+    with patch(
+        "snaffler.analysis.file_scanner.evaluate_content",
+        wraps=__import__("snaffler.analysis.content_scanner", fromlist=["evaluate_content"]).evaluate_content,
+    ) as spy:
+        r1 = scanner.scan_file("//srv/share1/notes.txt", len(data), 1700000000.0)
+        r2 = scanner.scan_file("//srv/share2/notes.txt", len(data), 1700000000.0)
+
+    assert spy.call_count == 1
+    assert r1 is None
+    assert r2 is None
+
+
+def test_dedup_content_disabled_by_default_runs_every_time():
+    """With dedup_content=False (the default), identical files are each
+    fully re-evaluated — no behavior change from before this feature."""
+    data = b"password=hunter2"
+    accessor = MagicMock()
+    accessor.read.return_value = data
+
+    evaluator = RuleEvaluator(
+        file_rules=[],
+        content_rules=[_content_rule()],
+        postmatch_rules=[],
+    )
+
+    scanner = FileScanner(make_cfg_dedup(dedup=False), accessor, evaluator)
+
+    with patch(
+        "snaffler.analysis.file_scanner.evaluate_content",
+        wraps=__import__("snaffler.analysis.content_scanner", fromlist=["evaluate_content"]).evaluate_content,
+    ) as spy:
+        scanner.scan_file("//srv/share1/config.txt", len(data), 1700000000.0)
+        scanner.scan_file("//srv/share2/config.txt", len(data), 1700000000.0)
+
+    assert spy.call_count == 2
+
+
+def test_dedup_content_respects_max_bytes_threshold():
+    """Content larger than dedup_max_bytes is never hashed/cached."""
+    data = b"password=hunter2" + b"x" * 1000
+    accessor = MagicMock()
+    accessor.read.return_value = data
+
+    evaluator = RuleEvaluator(
+        file_rules=[],
+        content_rules=[_content_rule()],
+        postmatch_rules=[],
+    )
+
+    # Threshold smaller than the data itself -> dedup never engages.
+    scanner = FileScanner(make_cfg_dedup(dedup=True, max_bytes=10), accessor, evaluator)
+
+    with patch(
+        "snaffler.analysis.file_scanner.evaluate_content",
+        wraps=__import__("snaffler.analysis.content_scanner", fromlist=["evaluate_content"]).evaluate_content,
+    ) as spy:
+        scanner.scan_file("//srv/share1/config.txt", len(data), 1700000000.0)
+        scanner.scan_file("//srv/share2/config.txt", len(data), 1700000000.0)
+
+    assert spy.call_count == 2
+
+
+def test_dedup_content_bypassed_for_relay_targeted_rules():
+    """Files reached via a RELAY (narrowed content_rule_names) must never
+    be served from the shared cache — the rule subset differs per-caller."""
+    from snaffler.classifiers.rules import ClassifierRule, EnumerationScope, MatchListType
+
+    data = b"import os\npassword=hunter2\n"
+    accessor = MagicMock()
+    accessor.read.return_value = data
+
+    relay_rule = ClassifierRule(
+        rule_name="RelayByExt",
+        enumeration_scope=EnumerationScope.FILE_ENUMERATION,
+        match_action=MatchAction.RELAY,
+        match_location=MatchLocation.FILE_EXTENSION,
+        wordlist_type=MatchListType.EXACT,
+        wordlist=[".config"],
+        triage=Triage.GREEN,
+        content_rule_names=["FindPassword"],
+    )
+
+    evaluator = RuleEvaluator(
+        file_rules=[relay_rule],
+        content_rules=[_content_rule()],
+        postmatch_rules=[],
+    )
+
+    scanner = FileScanner(make_cfg_dedup(dedup=True), accessor, evaluator)
+
+    with patch(
+        "snaffler.analysis.file_scanner.evaluate_content",
+        wraps=__import__("snaffler.analysis.content_scanner", fromlist=["evaluate_content"]).evaluate_content,
+    ) as spy:
+        scanner.scan_file("//srv/share1/a.config", len(data), 1700000000.0)
+        scanner.scan_file("//srv/share2/b.config", len(data), 1700000000.0)
+
+    assert spy.call_count == 2  # relay path never consults the cache
+
+
+def test_dedup_content_cache_hit_still_applies_postmatch_discard():
+    """Postmatch rules key off the *current* file's own name, so a second
+    file with identical content but a name matched by a postmatch DISCARD
+    rule must still be discarded, even on a cache hit."""
+    from snaffler.classifiers.rules import ClassifierRule, EnumerationScope, MatchListType
+
+    data = b"password=hunter2"
+    accessor = MagicMock()
+    accessor.read.return_value = data
+
+    postmatch_rule = ClassifierRule(
+        rule_name="DiscardKnownBoilerplateName",
+        enumeration_scope=EnumerationScope.POST_MATCH,
+        match_action=MatchAction.DISCARD,
+        match_location=MatchLocation.FILE_NAME,
+        wordlist_type=MatchListType.EXACT,
+        wordlist=["known_boilerplate.txt"],
+        triage=Triage.GREEN,
+    )
+
+    evaluator = RuleEvaluator(
+        file_rules=[],
+        content_rules=[_content_rule()],
+        postmatch_rules=[postmatch_rule],
+    )
+
+    scanner = FileScanner(make_cfg_dedup(dedup=True), accessor, evaluator)
+
+    # First file: ordinary name, content match stands and gets cached.
+    r1 = scanner.scan_file("//srv/share1/real_secret.txt", len(data), 1700000000.0)
+    assert isinstance(r1, FileResult)
+
+    # Second file: identical content (cache hit) but its own name is on the
+    # postmatch discard list -> must be discarded despite the cache hit.
+    r2 = scanner.scan_file("//srv/share2/known_boilerplate.txt", len(data), 1700000000.0)
+    assert r2 is None

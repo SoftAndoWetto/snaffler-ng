@@ -93,4 +93,6 @@ def make_scanner_cfg(match_filter=None, max_read=1024 * 1024):
     cfg.scanning.cert_passwords = []
     cfg.scanning.match_filter = match_filter
     cfg.scanning.skip_binary = False
+    cfg.scanning.dedup_content = False
+    cfg.scanning.dedup_max_bytes = max_read
     return cfg
