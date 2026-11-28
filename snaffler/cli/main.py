@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 import logging
+import os
+import re
+import shutil
 from enum import StrEnum
 from importlib.metadata import version as pkg_version
 from pathlib import Path
@@ -8,11 +11,18 @@ from typing import List, Optional
 import typer
 
 from snaffler.classifiers.loader import RuleLoader
-from snaffler.cli.config_builder import build_config
+from snaffler.cli.config_builder import build_config, is_explicit
 from snaffler.cli.grab import run_grab
 from snaffler.cli.results import results_app
 from snaffler.cli.run_scan import run_scan
 from snaffler.config.configuration import SnafflerConfiguration
+from snaffler.discovery.sshfs_mount import (
+    ON_EXISTING_MOUNT_MODES,
+    SSHFSMount,
+    SSHFSMountError,
+    SSHFSOptions,
+    SSHFSUnmountOnly,
+)
 from snaffler.engine.runner import SnafflerRunner
 from snaffler.utils.logger import setup_logging
 
@@ -170,6 +180,98 @@ def main(
         "--ftp-tls",
         help="Use FTPS (FTP over TLS) for --ftp targets",
         rich_help_panel="Targeting",
+    ),
+    # ---------------- SSH (sshfs) ----------------
+    ssh_host: Optional[str] = typer.Option(
+        None,
+        "--ssh-host",
+        help="Mount this host's filesystem over SSHFS and scan it as --local-fs (needs --ssh-user)",
+        rich_help_panel="SSH (sshfs)",
+    ),
+    ssh_user: Optional[str] = typer.Option(
+        None,
+        "--ssh-user",
+        help="SSH username for --ssh-host",
+        rich_help_panel="SSH (sshfs)",
+    ),
+    ssh_port: int = typer.Option(
+        22,
+        "--ssh-port",
+        help="SSH port for --ssh-host (default: 22)",
+        rich_help_panel="SSH (sshfs)",
+    ),
+    ssh_identity: Optional[Path] = typer.Option(
+        None,
+        "--ssh-identity",
+        help="Path to a private key file for --ssh-host",
+        rich_help_panel="SSH (sshfs)",
+    ),
+    ssh_password: Optional[str] = typer.Option(
+        None,
+        "--ssh-password",
+        help="SSH password for --ssh-host (requires 'sshpass' to be installed)",
+        rich_help_panel="SSH (sshfs)",
+    ),
+    ssh_opt: Optional[List[str]] = typer.Option(
+        None,
+        "--ssh-opt",
+        help='Raw ssh/sshfs -o option, repeatable, e.g. --ssh-opt "ProxyJump=bastion.example.com"',
+        rich_help_panel="SSH (sshfs)",
+    ),
+    ssh_insecure: bool = typer.Option(
+        False,
+        "--ssh-insecure",
+        help="Disable SSH host key checking for --ssh-host (throwaway/engagement targets)",
+        rich_help_panel="SSH (sshfs)",
+    ),
+    ssh_remote_path: str = typer.Option(
+        "/",
+        "--ssh-remote-path",
+        help='Remote path to mount (default: "/"). Windows targets: use a drive, e.g. "/C:"',
+        rich_help_panel="SSH (sshfs)",
+    ),
+    ssh_mount_point: Optional[Path] = typer.Option(
+        None,
+        "--ssh-mount-point",
+        help="Local SSHFS mountpoint (default: a fresh temp dir, removed on exit)",
+        rich_help_panel="SSH (sshfs)",
+    ),
+    ssh_include_virtual_fs: bool = typer.Option(
+        False,
+        "--ssh-include-virtual-fs",
+        help="Do NOT exclude /proc, /sys, /dev, /run from the scan (default: excluded)",
+        rich_help_panel="SSH (sshfs)",
+    ),
+    ssh_keep_mounted: bool = typer.Option(
+        False,
+        "--ssh-keep-mounted",
+        help="Leave the SSHFS mount in place after the scan instead of auto-unmounting",
+        rich_help_panel="SSH (sshfs)",
+    ),
+    ssh_reconnect: bool = typer.Option(
+        False,
+        "--ssh-reconnect",
+        help="Pass -o reconnect to sshfs (tolerate flaky links during a long scan)",
+        rich_help_panel="SSH (sshfs)",
+    ),
+    ssh_on_existing_mount: str = typer.Option(
+        "ask",
+        "--ssh-on-existing-mount",
+        help=f"What to do if --ssh-mount-point is already mounted: {'|'.join(ON_EXISTING_MOUNT_MODES)}",
+        rich_help_panel="SSH (sshfs)",
+    ),
+    ssh_verbose: bool = typer.Option(
+        False,
+        "--ssh-verbose",
+        help="Capture full SSH/SFTP protocol debug output during the mount step",
+        rich_help_panel="SSH (sshfs)",
+    ),
+    ssh_state_dir: Optional[Path] = typer.Option(
+        None,
+        "--ssh-state-dir",
+        help="Directory for auto-generated per-target state DBs (default: "
+        "$XDG_STATE_HOME/snaffler-ng/ssh or ~/.local/state/snaffler-ng/ssh)",
+        rich_help_panel="SSH (sshfs)",
     ),
     computer: Optional[List[str]] = typer.Option(
         None,
@@ -485,72 +587,159 @@ def main(
     if not no_banner:
         banner()
 
-    cfg = build_config(
-        ctx,
-        config_file=config_file,
-        username=username,
-        password=password,
-        nthash=nthash,
-        domain=domain,
-        netbios=netbios,
-        dc_host=dc_host,
-        smb_timeout=smb_timeout,
-        kerberos=kerberos,
-        use_kcache=use_kcache,
-        unc_targets=unc_targets,
-        local=local,
-        ftp=ftp,
-        ftp_file=ftp_file,
-        ftp_tls=ftp_tls,
-        computer=computer,
-        computer_file=computer_file,
-        shares_only=shares_only,
-        no_check_writable=no_check_writable,
-        check_writable=check_writable,
-        rescan_unreadable=rescan_unreadable,
-        domain_users=domain_users,
-        user_match=user_match,
-        user_min_len=user_min_len,
-        grab=grab,
-        include_disabled=include_disabled,
-        stdin_mode=stdin_mode,
-        share=share,
-        exclude_share=exclude_share,
-        exclude_unc=exclude_unc,
-        exclusions_file=exclusions_file,
-        max_hosts=max_hosts,
-        min_interest=min_interest,
-        max_read_bytes=max_read_bytes,
-        max_file_bytes=max_file_bytes,
-        context=context,
-        max_depth=max_depth,
-        fast=fast,
-        match_filter=match_filter,
-        skip_binary=skip_binary,
-        dedup_content=dedup_content,
-        dedup_max_bytes=dedup_max_bytes,
-        snaffle_path=snaffle_path,
-        max_threads=max_threads,
-        dns_threads=dns_threads,
-        max_threads_per_share=max_threads_per_share,
-        stealth=stealth,
-        rule_dir=rule_dir,
-        output_file=output_file,
-        log_level=log_level,
-        log_type=log_type,
-        no_color=no_color,
-        state=state,
-        fresh=fresh,
-        web=web,
-        web_port=web_port,
-        default_log_type=LogType.plain,
-    )
+    ssh_mount: Optional[SSHFSMount] = None
+    if ssh_host:
+        # Mounting happens before build_config()/run_scan() normally set up
+        # logging, so wire up console logging now too -- otherwise every
+        # logger.info() message during the mount step (and a reused-mount
+        # message, etc.) is silently dropped. run_scan() reconfigures this
+        # properly (incl. file output) once cfg is built; this just makes
+        # sure the mount phase isn't silent in the meantime.
+        if no_color:
+            from snaffler.utils import logger as _logger_mod
 
-    if grab:
-        run_grab(cfg)
-        raise typer.Exit()
+            _logger_mod.NO_COLOR = True
+        setup_logging(log_level=str(log_level), log_to_file=False, log_to_console=True, log_type="plain")
 
-    run_scan(cfg, socks_proxy=socks_proxy, nameserver=nameserver)
+        if local:
+            raise typer.BadParameter(
+                "--ssh-host is mutually exclusive with --local-fs (the SSH mount IS the local-fs target)"
+            )
+        if not ssh_user:
+            raise typer.BadParameter("--ssh-host requires --ssh-user")
+        if ssh_on_existing_mount not in ON_EXISTING_MOUNT_MODES:
+            raise typer.BadParameter(f"--ssh-on-existing-mount must be one of {ON_EXISTING_MOUNT_MODES}")
+        if ssh_password and shutil.which("sshpass") is None:
+            raise typer.BadParameter("--ssh-password requires 'sshpass' to be installed")
+
+        ssh_mount = SSHFSMount(
+            SSHFSOptions(
+                host=ssh_host,
+                user=ssh_user,
+                port=ssh_port,
+                identity=str(ssh_identity) if ssh_identity else None,
+                password=ssh_password,
+                ssh_opts=list(ssh_opt or []),
+                insecure=ssh_insecure,
+                remote_path=ssh_remote_path,
+                mount_point=str(ssh_mount_point) if ssh_mount_point else None,
+                reconnect=ssh_reconnect,
+                verbose=ssh_verbose,
+                on_existing_mount=ssh_on_existing_mount,
+                keep_mounted=ssh_keep_mounted,
+            )
+        )
+        try:
+            mount_path = ssh_mount.mount()
+        except SSHFSUnmountOnly as exc:
+            typer.echo(f"[ssh] {exc}", err=True)
+            ssh_mount.unmount()
+            raise typer.Exit()
+        except SSHFSMountError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            ssh_mount.unmount()
+            raise typer.Exit(code=1)
+
+        local = [str(mount_path)]
+
+        if not ssh_include_virtual_fs:
+            exclude_unc = [*(exclude_unc or []), "*/proc/*", "*/sys/*", "*/dev/*", "*/run/*"]
+
+        # snaffler-ng's --state DB marks a scanned path as "fully processed"
+        # and silently skips it on a later run against the same path. This
+        # script always scans the *mount point*, not the remote host
+        # directly, so reusing the same --ssh-mount-point against a
+        # DIFFERENT host or remote path with the default ./snaffler.db
+        # would cause that target to be silently skipped. Auto-generate a
+        # unique --state path per (host, remote-path) pair unless the
+        # caller already passed their own --state.
+        if not is_explicit(ctx, "state"):
+            default_state_dir = Path(
+                os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local" / "state"))
+            ) / "snaffler-ng" / "ssh"
+            state_dir = ssh_state_dir or default_state_dir
+            state_dir.mkdir(parents=True, exist_ok=True)
+            slug = re.sub(r"[^A-Za-z0-9._-]", "_", f"{ssh_host}_{ssh_remote_path}")
+            state = state_dir / f"{slug}.db"
+            typer.echo(
+                f"[ssh] using auto-generated per-target state DB: {state} "
+                "(delete it, or pass --fresh, for a clean rescan of this host+path)",
+                err=True,
+            )
+
+    try:
+        cfg = build_config(
+            ctx,
+            config_file=config_file,
+            username=username,
+            password=password,
+            nthash=nthash,
+            domain=domain,
+            netbios=netbios,
+            dc_host=dc_host,
+            smb_timeout=smb_timeout,
+            kerberos=kerberos,
+            use_kcache=use_kcache,
+            unc_targets=unc_targets,
+            local=local,
+            ftp=ftp,
+            ftp_file=ftp_file,
+            ftp_tls=ftp_tls,
+            computer=computer,
+            computer_file=computer_file,
+            shares_only=shares_only,
+            no_check_writable=no_check_writable,
+            check_writable=check_writable,
+            rescan_unreadable=rescan_unreadable,
+            domain_users=domain_users,
+            user_match=user_match,
+            user_min_len=user_min_len,
+            grab=grab,
+            include_disabled=include_disabled,
+            stdin_mode=stdin_mode,
+            share=share,
+            exclude_share=exclude_share,
+            exclude_unc=exclude_unc,
+            exclusions_file=exclusions_file,
+            max_hosts=max_hosts,
+            min_interest=min_interest,
+            max_read_bytes=max_read_bytes,
+            max_file_bytes=max_file_bytes,
+            context=context,
+            max_depth=max_depth,
+            fast=fast,
+            match_filter=match_filter,
+            skip_binary=skip_binary,
+            dedup_content=dedup_content,
+            dedup_max_bytes=dedup_max_bytes,
+            snaffle_path=snaffle_path,
+            max_threads=max_threads,
+            dns_threads=dns_threads,
+            max_threads_per_share=max_threads_per_share,
+            stealth=stealth,
+            rule_dir=rule_dir,
+            output_file=output_file,
+            log_level=log_level,
+            log_type=log_type,
+            no_color=no_color,
+            state=state,
+            fresh=fresh,
+            web=web,
+            web_port=web_port,
+            default_log_type=LogType.plain,
+            ssh_local_targets=local if ssh_mount is not None else None,
+        )
+
+        if grab:
+            run_grab(cfg)
+            raise typer.Exit()
+
+        run_scan(cfg, socks_proxy=socks_proxy, nameserver=nameserver)
+    finally:
+        # Always unmount the SSHFS target (if any), scan success, failure,
+        # or Ctrl-C alike -- mirrors ssh-snaffle.sh's `trap cleanup EXIT INT TERM`.
+        if ssh_mount is not None:
+            ssh_mount.unmount()
 
 
 if __name__ == "__main__":

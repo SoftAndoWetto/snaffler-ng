@@ -16,6 +16,12 @@ def _is_explicit(ctx: typer.Context, param: str) -> bool:
     return src is not None and src.name not in ("DEFAULT", "DEFAULT_MAP")
 
 
+def is_explicit(ctx: typer.Context, param: str) -> bool:
+    """Public wrapper around :func:`_is_explicit` for use outside this module
+    (e.g. the SSHFS targeting wire-up in ``snaffler/cli/main.py``)."""
+    return _is_explicit(ctx, param)
+
+
 def build_config(
     ctx: typer.Context,
     *,
@@ -76,6 +82,7 @@ def build_config(
     web: Any,
     web_port: Any,
     default_log_type: str = "plain",
+    ssh_local_targets: Any = None,
 ) -> SnafflerConfiguration:
 
     def _explicit(param: str) -> bool:
@@ -109,7 +116,13 @@ def build_config(
     # ---------- TARGETING ----------
     if _explicit("unc_targets"):
         cfg.targets.unc_targets = unc_targets or []
-    if _explicit("local"):
+    if ssh_local_targets is not None:
+        # Set programmatically by --ssh-host (an SSHFS mountpoint standing
+        # in for --local-fs) rather than typed on the command line, so it
+        # won't show up via ctx.get_parameter_source("local") -- apply it
+        # unconditionally instead of gating on _explicit("local").
+        cfg.targets.local_targets = list(ssh_local_targets)
+    elif _explicit("local"):
         cfg.targets.local_targets = local or []
     if _explicit("shares_only"):
         cfg.targets.shares_only = shares_only
@@ -255,7 +268,7 @@ def build_config(
     ):
         raise typer.BadParameter(
             "No targets specified. Use one of: "
-            "--unc, --local-fs, --ftp, --computer/--computer-file, --stdin, --domain, "
+            "--unc, --local-fs, --ssh-host, --ftp, --computer/--computer-file, --stdin, --domain, "
             "--grab, or --rescan-unreadable"
         )
 
